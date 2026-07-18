@@ -54,6 +54,7 @@
 
 use crate::{porter_duff::PorterDuff, rgba::Rgba};
 
+pub mod blend_modes;
 pub(crate) mod math;
 pub mod porter_duff;
 pub mod rgba;
