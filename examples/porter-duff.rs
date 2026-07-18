@@ -49,11 +49,7 @@ fn main() {
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().unwrap();
         writer.write_image_data(as_raw_data).unwrap();
-        println!(
-            "Wrote blended canvas for {blend_mode:?} to {name}",
-            blend_mode = blend_mode,
-            name = &name
-        );
+        println!("Wrote blended canvas for {blend_mode:?} to {name}");
     }
 }
 
