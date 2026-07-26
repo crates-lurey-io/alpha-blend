@@ -1,305 +1,218 @@
-//! Alpha blending using Porter-Duff coefficients.
+//! Compositing operators built from Porter-Duff coefficients.
 //!
-//! This module provides a [`BlendMode`] implementation that uses Porter-Duff coefficients.
+//! A [`CompositeMode`] decides *how much* the source and destination contribute to the result.
+//! A [`BlendMode`](crate::BlendMode) decides *how* their colors are mixed. The two are
+//! orthogonal and are combined by [`Composite`](crate::Composite).
 //!
-//! [`BlendMode`]: crate::BlendMode
+//! Each operator is a pair of coefficients `(Fa, Fb)` chosen from
+//! `{0, 1, as, ab, 1 - as, 1 - ab}`, applied as:
+//!
+//! ```text
+//! co = as * Fa * Cs + ab * Fb * Cb      (premultiplied)
+//! ao = as * Fa + ab * Fb
+//! ```
+//!
+//! See [Alpha compositing] for the derivation.
+//!
+//! [Alpha compositing]: https://en.wikipedia.org/wiki/Alpha_compositing#Alpha_blending
 
-use core::marker::PhantomData;
+use crate::channel::Channel;
 
-use crate::{
-    RgbaBlend,
-    rgba::{F32x4Rgba, Rgba},
-    vec4::F32x4,
-};
-
-/// A [`BlendMode`][] that uses [Porter-Duff coefficients] to blend colors.
+/// A Porter-Duff coefficient pair.
 ///
-/// [`BlendMode`]: crate::BlendMode
-/// [Porter-Duff coefficients]: https://en.wikipedia.org/wiki/Alpha_compositing#Alpha_blending
-#[derive(Debug, Clone, Copy)]
-pub struct PorterDuff<C, F: Fn(C, C) -> C> {
-    /// Computes the source alpha given the source and destination alpha values.
-    src: F,
+/// Returned by [`CompositeMode::coefficients`]. `src` is `Fa` and `dst` is `Fb`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Coefficients<C> {
+    /// The source coefficient, `Fa`.
+    pub src: C,
 
-    /// Computes the destination alpha given the source and destination alpha values.
-    dst: F,
-
-    /// Type of the alpha values used in blending.
-    _ty: PhantomData<C>,
+    /// The destination coefficient, `Fb`.
+    pub dst: C,
 }
 
-impl<C, F: Fn(C, C) -> C> PorterDuff<C, F> {
-    /// Creates a new `PorterDuff` with the given source and destination coefficient functions.
-    pub const fn new(src: F, dst: F) -> Self {
-        Self {
-            src,
-            dst,
-            _ty: PhantomData,
-        }
-    }
+/// How much the source and destination each contribute to a composite.
+///
+/// All operators assume **straight alpha** inputs. See [`Composite`](crate::Composite) to
+/// combine one of these with a [`BlendMode`](crate::BlendMode), or use a `CompositeMode`
+/// directly as an [`RgbaBlend`](crate::RgbaBlend) to composite with
+/// [`BlendMode::Normal`](crate::BlendMode::Normal).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CompositeMode {
+    /// Neither the source nor the destination is used; the result is transparent.
+    Clear,
+
+    /// Source pixels replace the destination.
+    Source,
+
+    /// Destination pixels are kept and the source is discarded.
+    Destination,
+
+    /// Source pixels are placed over the destination.
+    #[default]
+    SourceOver,
+
+    /// Destination pixels are placed over the source.
+    DestinationOver,
+
+    /// Source pixels are kept only where the destination is opaque.
+    SourceIn,
+
+    /// Destination pixels are kept only where the source is opaque.
+    DestinationIn,
+
+    /// Source pixels are kept only where the destination is transparent.
+    SourceOut,
+
+    /// Destination pixels are kept only where the source is transparent.
+    DestinationOut,
+
+    /// Source pixels are placed over the destination, clipped to the destination's shape.
+    SourceAtop,
+
+    /// Destination pixels are placed over the source, clipped to the source's shape.
+    DestinationAtop,
+
+    /// Only the non-overlapping regions of the source and destination are kept.
+    Xor,
+
+    /// Source and destination are added together.
+    ///
+    /// Saturates at [`Channel::ONE`] rather than overflowing. Before 0.3.0 the `f32` path could
+    /// return channels above `1.0` and required a manual
+    /// [`clamp`](crate::rgba::F32x4Rgba::clamp).
+    Plus,
 }
 
-impl PorterDuff<f32, fn(f32, f32) -> f32> {
-    /// Returns the result of the blend operation using source and destination alpha values.
+impl CompositeMode {
+    /// Every compositing operator, in Porter-Duff order.
+    ///
+    /// Because [`CompositeMode`] is `#[non_exhaustive]`, this array may grow in a minor
+    /// release.
+    pub const ALL: [Self; 13] = [
+        Self::Clear,
+        Self::Source,
+        Self::Destination,
+        Self::SourceOver,
+        Self::DestinationOver,
+        Self::SourceIn,
+        Self::DestinationIn,
+        Self::SourceOut,
+        Self::DestinationOut,
+        Self::SourceAtop,
+        Self::DestinationAtop,
+        Self::Xor,
+        Self::Plus,
+    ];
+
+    /// Returns this operator's `(Fa, Fb)` coefficients for the given straight alphas.
+    ///
+    /// ```rust
+    /// use alpha_blend::{CompositeMode, porter_duff::Coefficients};
+    ///
+    /// // SourceOver keeps all of the source and (1 - src_a) of the destination.
+    /// let c = CompositeMode::SourceOver.coefficients(128u8, 255u8);
+    /// assert_eq!(c, Coefficients { src: 255, dst: 127 });
+    /// ```
     #[must_use]
-    pub fn blend(&self, src: F32x4Rgba, dst: F32x4Rgba) -> F32x4Rgba {
-        let src_a = F32x4::splat((self.src)(src.alpha(), dst.alpha()));
-        let dst_a = F32x4::splat((self.dst)(src.alpha(), dst.alpha()));
-        let blend: F32x4 = src_a * F32x4::from(src) + dst_a * F32x4::from(dst);
-        blend.into_rgba()
-    }
-
-    /// Always returns zero (`0.0`) regardless of the source and destination alpha values.
-    const FN_ZERO: fn(f32, f32) -> f32 = |_, _| 0.0;
-
-    /// Always returns one (`1.0`) regardless of the source and destination alpha values.
-    const FN_ONE: fn(f32, f32) -> f32 = |_, _| 1.0;
-
-    /// Returns the source alpha value, ignoring the destination alpha value.
-    const FN_SRC: fn(f32, f32) -> f32 = |src, _| src;
-
-    /// Returns the destination alpha value, ignoring the source alpha value.
-    const FN_DST: fn(f32, f32) -> f32 = |_, dst| dst;
-
-    /// Returns one minus the source alpha value (`1.0 - src`).
-    const FN_ONE_MINUS_SRC: fn(f32, f32) -> f32 = |src, _| 1.0 - src;
-
-    /// Returns one minus the destination alpha value (`1.0 - dst`).
-    const FN_ONE_MINUS_DST: fn(f32, f32) -> f32 = |_, dst| 1.0 - dst;
-
-    /// Destination pixels covered by the source are cleared to `0.0`.
-    pub const CLEAR: Self = Self::new(Self::FN_ZERO, Self::FN_ZERO);
-
-    /// Destination pixels are replaced with the source pixels.
-    pub const SRC: Self = Self::new(Self::FN_ONE, Self::FN_ZERO);
-
-    /// Source pixels are replaced by the destination pixels.
-    pub const DST: Self = Self::new(Self::FN_ZERO, Self::FN_ONE);
-
-    /// Source color is placed over the destination color.
-    pub const SRC_OVER: Self = Self::new(Self::FN_SRC, Self::FN_ONE_MINUS_SRC);
-
-    /// Destination color is placed over the source color.
-    pub const DST_OVER: Self = Self::new(Self::FN_ONE_MINUS_DST, Self::FN_DST);
-
-    /// Source that overlaps the destination replaces the destination.
-    pub const SRC_IN: Self = Self::new(Self::FN_DST, Self::FN_ZERO);
-
-    /// Destination that overlaps the source replaces the source.
-    pub const DST_IN: Self = Self::new(Self::FN_ZERO, Self::FN_SRC);
-
-    /// Source that does not overlap the destination replaces the destination.
-    pub const SRC_OUT: Self = Self::new(Self::FN_ONE_MINUS_DST, Self::FN_ZERO);
-
-    /// Destination that does not overlap the source replaces the source.
-    pub const DST_OUT: Self = Self::new(Self::FN_ZERO, Self::FN_ONE_MINUS_SRC);
-
-    /// Source that overlaps the destination is blended with the destination.
-    pub const SRC_ATOP: Self = Self::new(Self::FN_DST, Self::FN_ONE_MINUS_SRC);
-
-    /// Destination that overlaps the source is blended with the source.
-    pub const DST_ATOP: Self = Self::new(Self::FN_ONE_MINUS_DST, Self::FN_SRC);
-
-    /// Non-overlapping regions of the source and destination are combined.
-    pub const XOR: Self = Self::new(Self::FN_ONE_MINUS_DST, Self::FN_ONE_MINUS_SRC);
-
-    /// Source and destination regions are added together.
-    pub const PLUS: Self = Self::new(Self::FN_ONE, Self::FN_ONE);
-}
-
-impl RgbaBlend for PorterDuff<f32, fn(f32, f32) -> f32> {
-    type Channel = f32;
-
-    fn apply(&self, src: Rgba<Self::Channel>, dst: Rgba<Self::Channel>) -> Rgba<Self::Channel> {
-        self.blend(src, dst)
+    pub fn coefficients<C: Channel>(self, src_a: C, dst_a: C) -> Coefficients<C> {
+        let (src, dst) = match self {
+            Self::Clear => (C::ZERO, C::ZERO),
+            Self::Source => (C::ONE, C::ZERO),
+            Self::Destination => (C::ZERO, C::ONE),
+            Self::SourceOver => (C::ONE, src_a.complement()),
+            Self::DestinationOver => (dst_a.complement(), C::ONE),
+            Self::SourceIn => (dst_a, C::ZERO),
+            Self::DestinationIn => (C::ZERO, src_a),
+            Self::SourceOut => (dst_a.complement(), C::ZERO),
+            Self::DestinationOut => (C::ZERO, src_a.complement()),
+            Self::SourceAtop => (dst_a, src_a.complement()),
+            Self::DestinationAtop => (dst_a.complement(), src_a),
+            Self::Xor => (dst_a.complement(), src_a.complement()),
+            Self::Plus => (C::ONE, C::ONE),
+        };
+        Coefficients { src, dst }
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)]
 mod tests {
     use super::*;
 
     #[test]
-    #[allow(clippy::float_cmp)]
-    fn f32_const_zero() {
-        let blend = PorterDuff::<f32, _>::FN_ZERO;
-        assert_eq!(blend(0.5, 0.5), 0.0);
-        assert_eq!(blend(1.0, 0.0), 0.0);
-        assert_eq!(blend(0.0, 1.0), 0.0);
+    fn all_contains_every_variant_once() {
+        for (i, a) in CompositeMode::ALL.iter().enumerate() {
+            for b in &CompositeMode::ALL[i + 1..] {
+                assert_ne!(a, b, "duplicate in ALL");
+            }
+        }
     }
 
     #[test]
-    #[allow(clippy::float_cmp)]
-    fn f32_const_one() {
-        let blend = PorterDuff::<f32, _>::FN_ONE;
-        assert_eq!(blend(0.5, 0.5), 1.0);
-        assert_eq!(blend(1.0, 0.0), 1.0);
-        assert_eq!(blend(0.0, 1.0), 1.0);
+    fn default_is_source_over() {
+        assert_eq!(CompositeMode::default(), CompositeMode::SourceOver);
     }
 
+    /// The canonical Porter-Duff table, transcribed independently of the implementation.
     #[test]
-    #[allow(clippy::float_cmp)]
-    fn f32_const_src() {
-        let blend = PorterDuff::<f32, _>::FN_SRC;
-        assert_eq!(blend(0.5, 0.5), 0.5);
-        assert_eq!(blend(1.0, 0.0), 1.0);
-        assert_eq!(blend(0.0, 1.0), 0.0);
+    fn coefficients_match_the_porter_duff_table() {
+        let (sa, da) = (0.25f32, 0.75f32);
+        let cases: &[(CompositeMode, f32, f32)] = &[
+            (CompositeMode::Clear, 0.0, 0.0),
+            (CompositeMode::Source, 1.0, 0.0),
+            (CompositeMode::Destination, 0.0, 1.0),
+            (CompositeMode::SourceOver, 1.0, 1.0 - 0.25),
+            (CompositeMode::DestinationOver, 1.0 - 0.75, 1.0),
+            (CompositeMode::SourceIn, 0.75, 0.0),
+            (CompositeMode::DestinationIn, 0.0, 0.25),
+            (CompositeMode::SourceOut, 1.0 - 0.75, 0.0),
+            (CompositeMode::DestinationOut, 0.0, 1.0 - 0.25),
+            (CompositeMode::SourceAtop, 0.75, 1.0 - 0.25),
+            (CompositeMode::DestinationAtop, 1.0 - 0.75, 0.25),
+            (CompositeMode::Xor, 1.0 - 0.75, 1.0 - 0.25),
+            (CompositeMode::Plus, 1.0, 1.0),
+        ];
+        assert_eq!(cases.len(), CompositeMode::ALL.len(), "table is complete");
+        for &(mode, fa, fb) in cases {
+            let got = mode.coefficients(sa, da);
+            assert_eq!(got.src, fa, "{mode:?} Fa");
+            assert_eq!(got.dst, fb, "{mode:?} Fb");
+        }
     }
 
+    /// Integer and float coefficients must describe the same operator.
     #[test]
-    #[allow(clippy::float_cmp)]
-    fn f32_const_dst() {
-        let blend = PorterDuff::<f32, _>::FN_DST;
-        assert_eq!(blend(0.5, 0.5), 0.5);
-        assert_eq!(blend(1.0, 0.0), 0.0);
-        assert_eq!(blend(0.0, 1.0), 1.0);
+    fn u8_and_f32_coefficients_agree() {
+        for mode in CompositeMode::ALL {
+            for sa in (0..=255u8).step_by(15) {
+                for da in (0..=255u8).step_by(15) {
+                    let int = mode.coefficients(sa, da);
+                    let flt = mode.coefficients(sa.to_f32(), da.to_f32());
+                    assert!((int.src.to_f32() - flt.src).abs() < 1e-6, "{mode:?} Fa");
+                    assert!((int.dst.to_f32() - flt.dst).abs() < 1e-6, "{mode:?} Fb");
+                }
+            }
+        }
     }
 
+    /// `Source` and `Destination` are mirror images, as are the `In`/`Out`/`Atop` pairs.
     #[test]
-    #[allow(clippy::float_cmp)]
-    fn f32_const_one_minus_src() {
-        let blend = PorterDuff::<f32, _>::FN_ONE_MINUS_SRC;
-        assert_eq!(blend(0.5, 0.5), 0.5);
-        assert_eq!(blend(1.0, 0.0), 0.0);
-        assert_eq!(blend(0.0, 1.0), 1.0);
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn f32_const_one_minus_dst() {
-        let blend = PorterDuff::<f32, _>::FN_ONE_MINUS_DST;
-        assert_eq!(blend(0.5, 0.5), 0.5);
-        assert_eq!(blend(1.0, 0.0), 1.0);
-        assert_eq!(blend(0.0, 1.0), 0.0);
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn clear() {
-        let blend = PorterDuff::<f32, _>::CLEAR;
-        let src_c = F32x4Rgba::new(0.5, 0.5, 0.5, 1.0);
-        let dst_c = F32x4Rgba::new(0.5, 0.5, 0.5, 1.0);
-        let result = blend.apply(src_c, dst_c);
-        assert_eq!(result, F32x4Rgba::zeroed());
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn src() {
-        let blend = PorterDuff::<f32, _>::SRC;
-        let src_c = F32x4Rgba::new(0.1, 0.2, 0.3, 1.0);
-        let dst_c = F32x4Rgba::new(0.4, 0.5, 0.6, 1.0);
-        let result = blend.apply(src_c, dst_c);
-        assert_eq!(result, src_c);
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn dst() {
-        let blend = PorterDuff::<f32, _>::DST;
-        let src_c = F32x4Rgba::new(0.1, 0.2, 0.3, 1.0);
-        let dst_c = F32x4Rgba::new(0.4, 0.5, 0.6, 1.0);
-        let result = blend.apply(src_c, dst_c);
-        assert_eq!(result, dst_c);
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn src_over() {
-        let blend = PorterDuff::<f32, _>::SRC_OVER;
-        let src_c = F32x4Rgba::new(0.1, 0.2, 0.3, 1.0);
-        let dst_c = F32x4Rgba::new(0.4, 0.5, 0.6, 1.0);
-        let result = blend.apply(src_c, dst_c);
-        assert_eq!(result, F32x4Rgba::new(0.1, 0.2, 0.3, 1.0));
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn dst_over() {
-        let blend = PorterDuff::<f32, _>::DST_OVER;
-        let src_c = F32x4Rgba::new(0.1, 0.2, 0.3, 1.0);
-        let dst_c = F32x4Rgba::new(0.4, 0.5, 0.6, 1.0);
-        let result = blend.apply(src_c, dst_c);
-        assert_eq!(result, F32x4Rgba::new(0.4, 0.5, 0.6, 1.0));
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn src_in() {
-        let blend = PorterDuff::<f32, _>::SRC_IN;
-        let src_c = F32x4Rgba::new(0.1, 0.2, 0.3, 1.0);
-        let dst_c = F32x4Rgba::new(0.4, 0.5, 0.6, 1.0);
-        let result = blend.apply(src_c, dst_c);
-        assert_eq!(result, F32x4Rgba::new(0.1, 0.2, 0.3, 1.0));
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn dst_in() {
-        let blend = PorterDuff::<f32, _>::DST_IN;
-        let src_c = F32x4Rgba::new(0.1, 0.2, 0.3, 1.0);
-        let dst_c = F32x4Rgba::new(0.4, 0.5, 0.6, 1.0);
-        let result = blend.apply(src_c, dst_c);
-        assert_eq!(result, F32x4Rgba::new(0.4, 0.5, 0.6, 1.0));
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn src_out() {
-        let blend = PorterDuff::<f32, _>::SRC_OUT;
-        let src_c = F32x4Rgba::new(0.1, 0.2, 0.3, 1.0);
-        let dst_c = F32x4Rgba::new(0.4, 0.5, 0.6, 1.0);
-        let result = blend.apply(src_c, dst_c);
-        assert_eq!(result, F32x4Rgba::new(0.0, 0.0, 0.0, 0.0));
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn dst_out() {
-        let blend = PorterDuff::<f32, _>::DST_OUT;
-        let src_c = F32x4Rgba::new(0.1, 0.2, 0.3, 1.0);
-        let dst_c = F32x4Rgba::new(0.4, 0.5, 0.6, 1.0);
-        let result = blend.apply(src_c, dst_c);
-        assert_eq!(result, F32x4Rgba::new(0.0, 0.0, 0.0, 0.0));
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn src_atop() {
-        let blend = PorterDuff::<f32, _>::SRC_ATOP;
-        let src_c = F32x4Rgba::new(0.1, 0.2, 0.3, 1.0);
-        let dst_c = F32x4Rgba::new(0.4, 0.5, 0.6, 1.0);
-        let result = blend.apply(src_c, dst_c);
-        assert_eq!(result, F32x4Rgba::new(0.1, 0.2, 0.3, 1.0));
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn dst_atop() {
-        let blend = PorterDuff::<f32, _>::DST_ATOP;
-        let src_c = F32x4Rgba::new(0.1, 0.2, 0.3, 1.0);
-        let dst_c = F32x4Rgba::new(0.4, 0.5, 0.6, 1.0);
-        let result = blend.apply(src_c, dst_c);
-        assert_eq!(result, F32x4Rgba::new(0.4, 0.5, 0.6, 1.0));
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn xor() {
-        let blend = PorterDuff::<f32, _>::XOR;
-        let src_c = F32x4Rgba::new(0.1, 0.2, 0.3, 1.0);
-        let dst_c = F32x4Rgba::new(0.4, 0.5, 0.6, 1.0);
-        let result = blend.apply(src_c, dst_c);
-        assert_eq!(result, F32x4Rgba::new(0.0, 0.0, 0.0, 0.0));
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)]
-    fn plus() {
-        let blend = PorterDuff::<f32, _>::PLUS;
-        let src_c = F32x4Rgba::new(0.1, 0.2, 0.3, 1.0);
-        let dst_c = F32x4Rgba::new(0.4, 0.5, 0.6, 1.0);
-        let result = blend.apply(src_c, dst_c);
-        assert_eq!(result, F32x4Rgba::new(0.5, 0.7, 0.900_000_04, 2.0));
+    fn operators_come_in_mirrored_pairs() {
+        let (sa, da) = (0.25f32, 0.75f32);
+        let pairs = [
+            (CompositeMode::Source, CompositeMode::Destination),
+            (CompositeMode::SourceOver, CompositeMode::DestinationOver),
+            (CompositeMode::SourceIn, CompositeMode::DestinationIn),
+            (CompositeMode::SourceOut, CompositeMode::DestinationOut),
+            (CompositeMode::SourceAtop, CompositeMode::DestinationAtop),
+        ];
+        for (a, b) in pairs {
+            let forward = a.coefficients(sa, da);
+            // Swapping the roles of source and destination swaps the coefficients.
+            let mirrored = b.coefficients(da, sa);
+            assert_eq!(forward.src, mirrored.dst, "{a:?} vs {b:?}");
+            assert_eq!(forward.dst, mirrored.src, "{a:?} vs {b:?}");
+        }
     }
 }

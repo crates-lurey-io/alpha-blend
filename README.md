@@ -7,63 +7,60 @@ Alpha blending and compositing in (optionally) zero-dependency Rust.
 [![Crates.io Version](https://img.shields.io/crates/v/alpha-blend)](https://crates.io/crates/alpha-blend)
 [![codecov](https://codecov.io/gh/crates-lurey-io/alpha-blend/graph/badge.svg?token=Z3VUWA3WYY)](https://codecov.io/gh/crates-lurey-io/alpha-blend)
 
+There are three pieces:
+
+- A `CompositeMode` decides **how much** of the source and destination survive. These are the
+  Porter-Duff operators.
+- A `BlendMode` decides **how** their colors are mixed. These are the W3C separable blend modes.
+- A `Composite` pairs the two. Either half can be used on its own, in which case the other
+  takes its default.
+
+```rust
+use alpha_blend::{BlendMode, Composite, CompositeMode, RgbaBlend, rgba::U8x4Rgba};
+
+let src = U8x4Rgba::new(255, 128, 0, 128);
+let dst = U8x4Rgba::new(0, 64, 255, 255);
+
+// Plain source-over.
+let out = CompositeMode::SourceOver.apply(src, dst);
+
+// Multiply, composited source-over.
+let out = Composite::new(BlendMode::Multiply, CompositeMode::SourceOver).apply(src, dst);
+```
+
+Everything is generic over the `Channel` trait, so `u8` and `f32` pixels go through the same
+code at their own precision. Integer channels round to nearest, once per operation, from a
+widened intermediate: `scale(255, 255) == 255`, and repeated compositing does not drift darker.
+
 ## Examples
 
 ```sh
 cargo run --example porter-duff --features bytemuck
 ```
 
-### `BlendMode::Clear`
+A blue square and a red square, each 50% transparent, overlapping in the middle.
 
-![](examples/out/blend_Clear.png)
+### Compositing operators
 
-### `BlendMode::Source`
+| | | |
+|---|---|---|
+| `Clear`<br>![](examples/out/composite_Clear.png) | `Source`<br>![](examples/out/composite_Source.png) | `Destination`<br>![](examples/out/composite_Destination.png) |
+| `SourceOver`<br>![](examples/out/composite_SourceOver.png) | `DestinationOver`<br>![](examples/out/composite_DestinationOver.png) | `SourceIn`<br>![](examples/out/composite_SourceIn.png) |
+| `DestinationIn`<br>![](examples/out/composite_DestinationIn.png) | `SourceOut`<br>![](examples/out/composite_SourceOut.png) | `DestinationOut`<br>![](examples/out/composite_DestinationOut.png) |
+| `SourceAtop`<br>![](examples/out/composite_SourceAtop.png) | `DestinationAtop`<br>![](examples/out/composite_DestinationAtop.png) | `Xor`<br>![](examples/out/composite_Xor.png) |
+| `Plus`<br>![](examples/out/composite_Plus.png) | | |
 
-![](examples/out/blend_Source.png)
+### Blend modes
 
-### `BlendMode::Destination`
+| | | |
+|---|---|---|
+| `Normal`<br>![](examples/out/blend_Normal.png) | `Multiply`<br>![](examples/out/blend_Multiply.png) | `Screen`<br>![](examples/out/blend_Screen.png) |
+| `Overlay`<br>![](examples/out/blend_Overlay.png) | `Darken`<br>![](examples/out/blend_Darken.png) | `Lighten`<br>![](examples/out/blend_Lighten.png) |
+| `ColorDodge`<br>![](examples/out/blend_ColorDodge.png) | `ColorBurn`<br>![](examples/out/blend_ColorBurn.png) | `HardLight`<br>![](examples/out/blend_HardLight.png) |
+| `SoftLight`<br>![](examples/out/blend_SoftLight.png) | `Difference`<br>![](examples/out/blend_Difference.png) | `Exclusion`<br>![](examples/out/blend_Exclusion.png) |
 
-![](examples/out/blend_Destination.png)
-
-### `BlendMode::SourceOver`
-
-![](examples/out/blend_SourceOver.png)
-
-### `BlendMode::DestinationOver`
-
-![](examples/out/blend_DestinationOver.png)
-
-### `BlendMode::SourceIn`
-
-![](examples/out/blend_SourceIn.png)
-
-### `BlendMode::DestinationIn`
-
-![](examples/out/blend_DestinationIn.png)
-
-### `BlendMode::SourceOut`
-
-![](examples/out/blend_SourceOut.png)
-
-### `BlendMode::DestinationOut`
-
-![](examples/out/blend_DestinationOut.png)
-
-### `BlendMode::SourceAtop`
-
-![](examples/out/blend_SourceAtop.png)
-
-### `BlendMode::DestinationAtop`
-
-![](examples/out/blend_DestinationAtop.png)
-
-### `BlendMode::Xor`
-
-![](examples/out/blend_Xor.png)
-
-### `BlendMode::Plus`
-
-![](examples/out/blend_Plus.png)
+The four non-separable modes (`Hue`, `Saturation`, `Color`, `Luminosity`) are not implemented;
+they operate on the whole RGB triple rather than one channel at a time.
 
 ## Contributing
 
