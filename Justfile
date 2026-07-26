@@ -42,7 +42,7 @@ doc-gen:
     rm target/doc/.lock
 
 semver-checks:
-    cargo tool cargo-semver-checks --baseline-version 0.1.2
+    cargo tool cargo-semver-checks --baseline-version 0.2.2
 
 msrv:
     cargo tool cargo-hack check --rust-version --workspace --all-targets --all-features --ignore-private
